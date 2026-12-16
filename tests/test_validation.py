@@ -10,6 +10,37 @@ from storage import Store
 
 
 class ValidationTests(unittest.TestCase):
+    def test_same_timestamp_uses_attempt_order_per_destination(self):
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        first, second = ("tv", "player"), ("other", "player")
+        a, b = "A" * 22, "B" * 22
+        self.assertTrue(store.record_handled(a, first, "A" * 11, when=1))
+        self.assertTrue(store.record_handled(b, first, "B" * 11, when=1))
+        self.assertTrue(store.record_handled(a, second, "A" * 11, when=1))
+        self.assertTrue(store.was_handled(b, first))
+        self.assertFalse(store.record_handled(b, first, "B" * 11, when=1))
+        self.assertTrue(store.record_handled(a, first, "A" * 11, when=1))
+        self.assertTrue(store.was_handled(a, first))
+        self.assertTrue(store.was_handled(a, second))
+
+    def test_unreadable_diagnostic_never_overrides_or_erases_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            original = Store(path)
+            original.record_handled("A" * 22, ("tv", "player"), "A" * 11)
+            with original.db:
+                original.db.execute("INSERT INTO state VALUES ('last_done', '{')")
+            original.close()
+            reopened = Store(path)
+            try:
+                self.assertIsNone(reopened.get_state("last_done"))
+                self.assertTrue(reopened.was_handled("A" * 22, ("tv", "player")))
+                self.assertEqual(reopened.db.execute(
+                    "SELECT payload FROM state WHERE name='last_done'").fetchone()[0], "{")
+            finally:
+                reopened.close()
+
     def test_track_rejects_incomplete_or_malformed_metadata(self):
         valid = ("A" * 22, "Track", ("Artist",), 180)
         for values in (

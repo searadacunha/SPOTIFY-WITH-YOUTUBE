@@ -96,7 +96,12 @@ Three independent mechanisms:
    An `attempted` row is committed before dispatch, then marked `sent` on confirmation.
    Only the latest row per TV target and package blocks: the same track is never sent
    twice in a row (restart, rules change, metadata change, uncertain send), and
-   A → B → A sends A again. The legacy last sent outcome is imported.
+   A → B → A sends A again. One SQLite statement compares and reserves each attempt.
+   The latest insertion for the destination wins even if timestamps tie or the
+   clock moves backwards. Each replacement receives a new rowid, while a confirmation
+   keeps its original rowid. Import a legacy confirmed send only when that
+   destination has no history. A malformed `last_done` diagnostic is ignored
+   without deleting it or relaxing any TV ownership checks.
 3. **TV control** (`state.tv_control`). `manual_override`, destination, generation,
    owned `video_id`, reason. Missing state and startup mean manual override.
    Spotify TV in the focused window claims control (new generation, no owned video

@@ -8,6 +8,26 @@ from dataclasses import asdict
 from youtube_match import SCORING_VERSION
 
 
+def _valid_last_done(value):
+    """Only this diagnostic, unlike TV ownership, may safely be ignored."""
+    if not isinstance(value, dict):
+        return False
+    destination, when = value.get("destination"), value.get("time")
+    return (value.get("outcome") in ("sent", "no_match")
+            and isinstance(value.get("track_id"), str) and bool(value["track_id"])
+            and (value.get("video_id") is None or isinstance(value["video_id"], str))
+            and isinstance(destination, list) and len(destination) == 2
+            and all(isinstance(part, str) and part for part in destination)
+            and ((type(when) is int and 0 <= when < 2**63)
+                 or (type(when) is float and when >= 0 and math.isfinite(when))))
+
+
+# Each INSERT OR REPLACE appends a row, even when revisiting a previous track.
+# Wall time can tie or move backwards. Confirmation updates the row in place.
+_LATEST = ("SELECT track_id FROM handled_tracks WHERE target=? AND package=? "
+           "ORDER BY rowid DESC LIMIT 1")
+
+
 class Store:
     def __init__(self, path):
         self.db = sqlite3.connect(path, timeout=10)
@@ -17,17 +37,16 @@ class Store:
         self.db.execute("CREATE TABLE IF NOT EXISTS handled_tracks (track_id TEXT, target TEXT, package TEXT, outcome TEXT, video_id TEXT, time REAL, PRIMARY KEY (track_id, target, package))")
         self.db.commit()
         previous = self.get_state("last_done")
-        # Older installs may contain incomplete state snapshots. Migrate only
-        # complete confirmed sends; a malformed record must not crash startup.
-        destination = previous.get("destination") if isinstance(previous, dict) else None
-        when = previous.get("time") if isinstance(previous, dict) else None
-        if (isinstance(previous, dict) and previous.get("outcome") == "sent"
-                and isinstance(previous.get("track_id"), str)
-                and isinstance(destination, (list, tuple)) and len(destination) == 2
-                and all(isinstance(part, str) and part for part in destination)
-                and type(when) in (int, float) and math.isfinite(when)):
-            self.record_handled(previous["track_id"], destination,
-                                previous.get("video_id"), "sent", when)
+        if previous and previous["outcome"] == "sent":
+            # Seed a legacy destination once. Its last confirmed send can be
+            # older than an uncertain attempt already committed by the bridge.
+            destination = previous["destination"]
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO handled_tracks SELECT ?, ?, ?, 'sent', ?, ? "
+                    "WHERE NOT EXISTS (SELECT 1 FROM handled_tracks WHERE target=? AND package=?)",
+                    (previous["track_id"], *destination, previous.get("video_id"),
+                     previous["time"], *destination))
 
     @staticmethod
     def fingerprint(track, cfg):
@@ -74,7 +93,15 @@ class Store:
 
     def get_state(self, name):
         row = self.db.execute("SELECT payload FROM state WHERE name=?", (name,)).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        if name != "last_done":
+            return json.loads(row[0])
+        try:
+            value = json.loads(row[0])
+        except (ValueError, TypeError):
+            return None
+        return value if _valid_last_done(value) else None
 
     def set_state(self, name, data):
         with self.db:
@@ -82,19 +109,18 @@ class Store:
 
     def was_handled(self, track_id, destination):
         # Only the latest track sent to this TV is blocked: a song played again later gets its clip again.
-        row = self.db.execute("SELECT track_id FROM handled_tracks WHERE target=? AND package=? ORDER BY time DESC LIMIT 1",
-                              tuple(destination)).fetchone()
+        row = self.db.execute(_LATEST, tuple(destination)).fetchone()
         return row is not None and row[0] == track_id
 
     def record_handled(self, track_id, destination, video_id, outcome="attempted", when=None):
         # Record before dispatch: an uncertain delivery must never become an automatic retry.
-        # shortcut: check-then-write is not atomic across processes; the bridge.lock flock keeps a single sender.
-        if self.was_handled(track_id, destination):
-            return False
+        # Compare and reserve in a single SQLite statement, including on restart.
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO handled_tracks VALUES (?, ?, ?, ?, ?, ?)",
-                            (track_id, *destination, outcome, video_id, time.time() if when is None else when))
-        return True
+            result = self.db.execute(
+                f"INSERT OR REPLACE INTO handled_tracks SELECT ?, ?, ?, ?, ?, ? WHERE ({_LATEST}) IS NOT ?",
+                (track_id, *destination, outcome, video_id, time.time() if when is None else when,
+                 *destination, track_id))
+        return result.rowcount == 1
 
     def confirm_handled(self, track_id, destination):
         with self.db:
