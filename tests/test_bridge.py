@@ -1,4 +1,3 @@
-import copy
 import json
 from pathlib import Path
 import tempfile
@@ -14,7 +13,7 @@ from smarttube_adb import SmartTube, ManualOverride
 from spotify_source import from_local, from_web
 from tv_source import TVSource, from_tv, page_metadata
 from storage import Store
-from youtube_match import candidate_artists, rank, resolve, score, song_title, video_details
+from youtube_match import score
 
 
 class Fixtures(unittest.TestCase):
@@ -82,6 +81,27 @@ class StorageAndLoopTests(Fixtures):
         self.assertEqual(bridge.step(), "duplicate")
         self.assertEqual(self.bridge().step(), "duplicate")
         self.tv.send.assert_called_once_with(self.video["id"], track_id=self.track.id, generation="test")
+
+    def test_incomplete_legacy_snapshot_does_not_break_playback(self):
+        self.store.set_state("last_done", {"outcome": "no_match"})
+        self.assertEqual(self.bridge().step(), "sent")
+        self.tv.send.assert_called_once()
+
+    def test_clock_rollback_never_replays_an_uncertain_dispatch_on_restart(self):
+        bridge = self.bridge()
+        with patch("storage.time.time", return_value=200):
+            self.assertEqual(bridge.step(), "sent")
+        other = Track("1" * 22, "Other", ("Artist",), 200)
+        self.assertTrue(self.store.record_handled(other.id, bridge.destination, "B" * 11,
+                                                  when=100))
+        # A timeout leaves the last confirmed send pointing at the first track.
+        # Reopening the database must preserve the newer, unconfirmed attempt.
+        reopened = Store(Path(self.tmp.name) / "cache.sqlite3")
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.was_handled(other.id, bridge.destination))
+        self.assertFalse(reopened.record_handled(other.id, bridge.destination, "B" * 11))
+        self.assertEqual(Bridge(self.cfg, self.source, self.tv, reopened).step(), "sent")
+        self.assertEqual(self.tv.send.call_count, 2)
 
     def test_track_change_then_back(self):
         bridge = self.bridge()
